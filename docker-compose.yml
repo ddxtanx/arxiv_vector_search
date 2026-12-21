@@ -1,0 +1,41 @@
+# Local development stack: pgvector postgres + the pipeline CLI.
+#   docker compose up -d postgres
+#   docker compose run --rm pipeline --update_arxiv_metadata --embed --limit 20
+# DATABASE_URL below matches the postgres service.
+services:
+  postgres:
+    image: pgvector/pgvector:pg17
+    environment:
+      POSTGRES_USER: arxiv
+      POSTGRES_PASSWORD: arxiv
+      POSTGRES_DB: arxiv_vector
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U arxiv"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  pipeline:
+    build: .
+    profiles: ["cli"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://arxiv:arxiv@postgres:5432/arxiv_vector
+      # Host llama-swap: on Linux use the host gateway; adjust as needed.
+      EMBEDDING_BASE_URL: ${EMBEDDING_BASE_URL:-http://host.docker.internal:8080}
+      CHAT_MODEL: ${CHAT_MODEL:-}
+      CHAT_BASE_URL: ${CHAT_BASE_URL:-}
+      RERANK_MODEL: ${RERANK_MODEL:-}
+      EMBED_CONCURRENCY: ${EMBED_CONCURRENCY:-4}
+    volumes:
+      - ./data:/data
+    command: ["--help"]
+
+volumes:
+  pgdata:
