@@ -113,12 +113,14 @@ if __name__ == "__main__":
         "--split_engine",
         type=str,
         choices=["python", "rust"],
-        default="python",
+        default="rust",
         help=(
-            "Document splitting engine. 'rust' uses the rayon-parallel "
-            "fastsplit binary (rust/fastsplit; ~2-3x faster on the extract+"
-            "split stage, character-based chunking only — build the binary "
-            "first). 'python' is the default MuPDF/langchain path."
+            "Document splitting engine. 'rust' is the default: the rayon-"
+            "parallel fastsplit crate (rust/fastsplit; ~2-3x faster on the "
+            "extract+split stage, character-based chunking only — build the "
+            "binary first: cargo build --release -p fastsplit). 'python' is "
+            "the legacy MuPDF/langchain path (fallback if the rust binary "
+            "is unavailable)."
         ),
     )
 
