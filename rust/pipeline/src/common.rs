@@ -32,6 +32,9 @@ impl DocumentType {
 pub struct Document {
     pub identifier: String,
     pub pdf_type: DocumentType,
+    /// arXiv/paper title when known (metadata-seeded); used for eval seeding
+    /// and contextual embedding headers. Never chunk text.
+    pub title: Option<String>,
 }
 
 impl Document {
@@ -39,6 +42,7 @@ impl Document {
         Document {
             identifier: identifier.into(),
             pdf_type: DocumentType::Arxiv,
+            title: None,
         }
     }
 
@@ -48,6 +52,12 @@ impl Document {
             DocumentType::Url => self.identifier.clone(),
             DocumentType::Doi => format!("https://doi.org/{}", self.identifier),
         }
+    }
+
+    /// arXiv e-print (LaTeX source tarball) for the identifier as given
+    /// (version-pinned ids stay pinned).
+    pub fn eprint_url(&self) -> String {
+        format!("https://arxiv.org/e-print/{}", self.identifier)
     }
 
     /// Parity with ArxivDocument.get_gcloud_blob_name (bucket arxiv-dataset).
@@ -64,6 +74,50 @@ impl Document {
 
     pub fn filename(&self) -> String {
         format!("{}.pdf", self.identifier)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SourceMode {
+    /// Prefer LaTeX e-print source; fall back to PDF when no source exists.
+    Auto,
+    /// Source only; error when missing.
+    Tex,
+    /// Never fetch source.
+    Pdf,
+}
+
+impl SourceMode {
+    pub fn parse(s: &str) -> Option<SourceMode> {
+        match s.to_ascii_lowercase().as_str() {
+            "auto" => Some(SourceMode::Auto),
+            "tex" | "source" | "latex" => Some(SourceMode::Tex),
+            "pdf" => Some(SourceMode::Pdf),
+            _ => None,
+        }
+    }
+}
+
+/// Which artifact a document was actually embedded from. Recorded per
+/// (document, model) so rerank-refetch reproduces identical chunking.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SourceKind {
+    Pdf,
+    Tex,
+}
+
+impl SourceKind {
+    pub fn db_name(&self) -> &'static str {
+        match self {
+            SourceKind::Pdf => "pdf",
+            SourceKind::Tex => "tex",
+        }
+    }
+    pub fn from_db_name(s: &str) -> SourceKind {
+        match s {
+            "tex" => SourceKind::Tex,
+            _ => SourceKind::Pdf,
+        }
     }
 }
 

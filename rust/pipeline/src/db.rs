@@ -12,15 +12,23 @@
 //! - query sets hnsw.ef_search INSIDE a transaction (SET LOCAL outside a
 //!   transaction is a silent no-op — a real bug in the Python layer).
 //! - BIGINT document ids (multi-million-row arXiv corpus).
+//! - models.chunker_config records the chunker settings (source mode,
+//!   section-awareness, context headers) that produced this model's rows;
+//!   rerank-refetch uses the stored value, so changing chunking can never
+//!   silently misalign chunk_index -> text.
+//! - doc_states.source records pdf vs tex per (doc, model): the reranker
+//!   refetches the *same* artifact kind that was embedded.
+//! - documents.title (arXiv metadata, not chunk text) — used for eval
+//!   seeding and contextual embedding headers.
 
-use crate::common::{Document, DocumentType, State};
+use crate::common::{Document, DocumentType, SourceKind, State};
 use pgvector::HalfVector;
 use postgres::{Client, NoTls};
 use std::collections::HashMap;
 
 /// One vector-search hit: which chunk of which document, and how close.
 /// No text here by design — chunk text is never stored; rerank callers
-/// re-derive it by re-extracting the source PDF (deterministic splitter).
+/// re-derive it by re-extracting the source (deterministic splitter).
 #[derive(Debug, Clone)]
 pub struct QueryHit {
     pub identifier: String,
@@ -38,6 +46,7 @@ pub struct ModelRow {
     pub chunk_overlap: i32,
     pub document_prefix: String,
     pub query_prefix: String,
+    pub chunker_config: String,
 }
 
 pub struct Db {
@@ -84,7 +93,8 @@ impl Db {
                 "CREATE TABLE IF NOT EXISTS documents (
                      id BIGSERIAL PRIMARY KEY,
                      identifier TEXT UNIQUE NOT NULL,
-                     pdf_type TEXT NOT NULL
+                     pdf_type TEXT NOT NULL,
+                     title TEXT
                  );
                  CREATE TABLE IF NOT EXISTS models (
                      id SERIAL PRIMARY KEY,
@@ -95,6 +105,7 @@ impl Db {
                      chunk_overlap INT NOT NULL,
                      document_prefix TEXT NOT NULL DEFAULT '',
                      query_prefix TEXT NOT NULL DEFAULT '',
+                     chunker_config TEXT NOT NULL DEFAULT '',
                      base_url TEXT
                  );
                  CREATE TABLE IF NOT EXISTS doc_states (
@@ -102,11 +113,16 @@ impl Db {
                      model_id INT NOT NULL REFERENCES models(id) ON DELETE CASCADE,
                      state TEXT NOT NULL,
                      error_message TEXT,
+                     source TEXT,
                      updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
                      PRIMARY KEY (document_id, model_id)
                  );
                  CREATE INDEX IF NOT EXISTS idx_doc_states_model_state
-                     ON doc_states (model_id, state);",
+                     ON doc_states (model_id, state);
+                 -- additive migration for databases created before these columns
+                 ALTER TABLE documents  ADD COLUMN IF NOT EXISTS title TEXT;
+                 ALTER TABLE models     ADD COLUMN IF NOT EXISTS chunker_config TEXT NOT NULL DEFAULT '';
+                 ALTER TABLE doc_states ADD COLUMN IF NOT EXISTS source TEXT;",
             )
             .map_err(|e| perr("schema", e))?;
         Ok(())
@@ -134,13 +150,14 @@ impl Db {
         chunk_overlap: i32,
         document_prefix: &str,
         query_prefix: &str,
+        chunker_config: &str,
         base_url: Option<&str>,
     ) -> Result<(), String> {
         self.client
             .execute(
                 "INSERT INTO models (name, embedding_dim, batch_size, chunk_size, chunk_overlap,
-                                     document_prefix, query_prefix, base_url)
-                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (name) DO NOTHING",
+                                     document_prefix, query_prefix, chunker_config, base_url)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT (name) DO NOTHING",
                 &[
                     &name,
                     &embedding_dim,
@@ -149,6 +166,7 @@ impl Db {
                     &chunk_overlap,
                     &document_prefix,
                     &query_prefix,
+                    &chunker_config,
                     &base_url,
                 ],
             )
@@ -157,7 +175,7 @@ impl Db {
             .client
             .query_one(
                 "SELECT id, name, embedding_dim, batch_size, chunk_size, chunk_overlap,
-                        document_prefix, query_prefix FROM models WHERE name = $1",
+                        document_prefix, query_prefix, chunker_config FROM models WHERE name = $1",
                 &[&name],
             )
             .map_err(|e| perr("model select", e))?;
@@ -170,6 +188,7 @@ impl Db {
             chunk_overlap: row.get("chunk_overlap"),
             document_prefix: row.get("document_prefix"),
             query_prefix: row.get("query_prefix"),
+            chunker_config: row.get("chunker_config"),
         };
         if m.embedding_dim != embedding_dim {
             eprintln!(
@@ -181,6 +200,14 @@ impl Db {
             eprintln!(
                 "warning: model '{name}' stored prefixes ({:?}/{:?}) differ from requested ({:?}/{:?}) — using stored",
                 m.document_prefix, m.query_prefix, document_prefix, query_prefix
+            );
+        }
+        if !m.chunker_config.is_empty() && m.chunker_config != chunker_config {
+            eprintln!(
+                "warning: model '{name}' was embedded with chunker config {:?}, requested {:?} \
+                 — rerank-refetch will use the STORED config so chunk_index stays aligned; \
+                 embeddings for this model must be re-made to change chunking",
+                m.chunker_config, chunker_config
             );
         }
         self.model = Some(m);
@@ -212,16 +239,17 @@ impl Db {
         Ok(())
     }
 
-    /// Upsert documents; returns nothing but warms nothing (ids resolved
-    /// on demand by identifier).
+    /// Upsert documents; a non-null title never overwrites an existing one,
+    /// but a missing title is filled in when later supplied.
     pub fn add_documents(&mut self, docs: &[Document]) -> Result<(), String> {
         for chunk in docs.chunks(1000) {
             let mut tx = self.client.transaction().map_err(|e| e.to_string())?;
             for d in chunk {
                 tx.execute(
-                    "INSERT INTO documents (identifier, pdf_type) VALUES ($1,$2)
-                     ON CONFLICT (identifier) DO NOTHING",
-                    &[&d.identifier, &d.pdf_type.db_name()],
+                    "INSERT INTO documents (identifier, pdf_type, title) VALUES ($1,$2,$3)
+                     ON CONFLICT (identifier) DO UPDATE
+                       SET title = COALESCE(documents.title, EXCLUDED.title)",
+                    &[&d.identifier, &d.pdf_type.db_name(), &d.title],
                 )
                 .map_err(|e| perr("add_documents", e))?;
             }
@@ -251,7 +279,7 @@ impl Db {
         let rows = self
             .client
             .query(
-                "SELECT d.identifier, d.pdf_type FROM doc_states s
+                "SELECT d.identifier, d.pdf_type, d.title FROM doc_states s
                  JOIN documents d ON d.id = s.document_id
                  WHERE s.model_id = $1 AND s.state = 'missing'
                  ORDER BY d.id LIMIT $2",
@@ -263,6 +291,7 @@ impl Db {
             .map(|r| Document {
                 identifier: r.get("identifier"),
                 pdf_type: DocumentType::from_db_name(r.get("pdf_type")),
+                title: r.get("title"),
             })
             .collect())
     }
@@ -288,6 +317,70 @@ impl Db {
                 .map_err(|e| perr("set_states", e))?;
         }
         Ok(())
+    }
+
+    /// Record which artifact kind (pdf/tex) each doc was embedded from,
+    /// so rerank-refetch reproduces the exact chunk boundaries.
+    pub fn set_sources(
+        &mut self,
+        ident_to_source: &HashMap<String, SourceKind>,
+    ) -> Result<(), String> {
+        if ident_to_source.is_empty() {
+            return Ok(());
+        }
+        let m = self.model().id;
+        let mut pairs: Vec<(&String, String)> = ident_to_source
+            .iter()
+            .map(|(k, v)| (k, v.db_name().to_string()))
+            .collect();
+        pairs.sort();
+        for chunk in pairs.chunks(5000) {
+            // one statement per distinct source value keeps it set-based
+            for src in ["pdf", "tex"] {
+                let sel: Vec<&String> = chunk.iter().filter(|p| p.1 == src).map(|p| p.0).collect();
+                if sel.is_empty() {
+                    continue;
+                }
+                self.client
+                    .execute(
+                        "UPDATE doc_states SET source = $3
+                         WHERE model_id = $1 AND document_id IN
+                           (SELECT id FROM documents WHERE identifier = ANY($2))",
+                        &[&m, &sel, &src],
+                    )
+                    .map_err(|e| perr("set_sources", e))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// identifier -> source kind recorded at embed time (default pdf).
+    pub fn get_sources(
+        &mut self,
+        identifiers: &[String],
+    ) -> Result<HashMap<String, SourceKind>, String> {
+        let m = self.model().id;
+        let mut map = HashMap::new();
+        for chunk in identifiers.chunks(10000) {
+            let rows = self
+                .client
+                .query(
+                    "SELECT d.identifier, s.source FROM doc_states s
+                     JOIN documents d ON d.id = s.document_id
+                     WHERE s.model_id = $1 AND d.identifier = ANY($2)",
+                    &[&m, &chunk],
+                )
+                .map_err(|e| e.to_string())?;
+            for r in rows {
+                let ident: String = r.get("identifier");
+                let src: Option<String> = r.get("source");
+                map.insert(
+                    ident,
+                    SourceKind::from_db_name(src.as_deref().unwrap_or("pdf")),
+                );
+            }
+        }
+        Ok(map)
     }
 
     pub fn state_counts(&mut self) -> Result<Vec<(String, i64)>, String> {
@@ -364,6 +457,29 @@ impl Db {
             .collect())
     }
 
+    /// Random sample of (identifier, title, source) among docs already
+    /// embedded for this model — seeds eval files (--sample_eval).
+    pub fn sample_embedded(
+        &mut self,
+        limit: i64,
+    ) -> Result<Vec<(String, Option<String>, String)>, String> {
+        let m = self.model().id;
+        let rows = self
+            .client
+            .query(
+                "SELECT d.identifier, d.title, s.source FROM doc_states s
+                 JOIN documents d ON d.id = s.document_id
+                 WHERE s.model_id = $1 AND s.state = 'embedded'
+                 ORDER BY random() LIMIT $2",
+                &[&m, &limit],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(rows
+            .iter()
+            .map(|r| (r.get("identifier"), r.get("title"), r.get("source")))
+            .collect())
+    }
+
     /// Drop this model's embeddings + states (documents/models kept).
     pub fn flush_model(&mut self) -> Result<(), String> {
         let m = self.model().id;
@@ -385,7 +501,7 @@ impl Db {
                  WHERE model_id = $1 AND state IN ('download_error','split_error')",
                 &[&m],
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| perr("flush_errors", e))?;
         Ok(())
     }
 

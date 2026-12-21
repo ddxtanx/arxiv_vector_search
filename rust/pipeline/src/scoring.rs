@@ -35,6 +35,49 @@ impl DocScoreMethod {
     }
 }
 
+/// Fraction of relevant docs appearing in the top-k of a ranked list.
+pub fn recall_at_k(ranked: &[&str], relevant: &[&str], k: usize) -> f64 {
+    if relevant.is_empty() {
+        return 0.0;
+    }
+    let top: std::collections::HashSet<&str> = ranked.iter().copied().take(k).collect();
+    let found = relevant.iter().copied().filter(|r| top.contains(r)).count();
+    found as f64 / relevant.len() as f64
+}
+
+/// 1 / rank of the first relevant hit (0 when absent).
+pub fn reciprocal_rank(ranked: &[&str], relevant: &[&str]) -> f64 {
+    for (i, id) in ranked.iter().enumerate() {
+        if relevant.contains(id) {
+            return 1.0 / (i + 1) as f64;
+        }
+    }
+    0.0
+}
+
+/// nDCG@k with binary relevance: gains 1 for relevant docs, discount log2(rank+1).
+pub fn ndcg_at_k(ranked: &[&str], relevant: &[&str], k: usize) -> f64 {
+    if relevant.is_empty() {
+        return 0.0;
+    }
+    let relset: std::collections::HashSet<&str> = relevant.iter().copied().collect();
+    let dcg: f64 = ranked
+        .iter()
+        .enumerate()
+        .take(k)
+        .filter(|&(_, id)| relset.contains(id))
+        .map(|(i, _)| 1.0 / (i as f64 + 2.0).log2())
+        .sum();
+    let idcg: f64 = (0..relevant.len().min(k))
+        .map(|i| 1.0 / (i as f64 + 2.0).log2())
+        .sum();
+    if idcg == 0.0 {
+        0.0
+    } else {
+        dcg / idcg
+    }
+}
+
 /// Aggregate a document's chunk scores (higher=better) into one score.
 pub fn doc_score(scores: &[f64], method: DocScoreMethod, k: usize) -> f64 {
     if scores.is_empty() {
@@ -119,5 +162,43 @@ mod tests {
         ] {
             assert_eq!(doc_score(&[], m, 5), 0.0);
         }
+    }
+
+    // ---- ranking quality metrics (binary relevance) ----
+
+    #[test]
+    fn recall_and_mrr_hand_computed() {
+        let ranked = ["a", "b", "c", "d"];
+        let rel = ["c", "z"];
+        // 'c' is in top 4 but 'z' never appears: recall@4 = 1/2 by definition
+        assert!((recall_at_k(&ranked, &rel, 4) - 0.5).abs() < 1e-9);
+        // 'c' sits at rank 3, so nothing relevant is in the top 2
+        assert_eq!(recall_at_k(&ranked, &rel, 2), 0.0);
+        // relevant present in ranking -> recall 1.0
+        assert!((recall_at_k(&ranked, &["c"], 4) - 1.0).abs() < 1e-9);
+        // first relevant at rank 3 -> mrr = 1/3
+        assert!((reciprocal_rank(&ranked, &rel) - 1.0 / 3.0).abs() < 1e-9);
+        // nothing relevant -> both zero
+        assert_eq!(recall_at_k(&ranked, &["q"], 4), 0.0);
+        assert_eq!(reciprocal_rank(&ranked, &["q"]), 0.0);
+    }
+
+    #[test]
+    fn ndcg_hand_computed_binary() {
+        // one relevant doc at rank 3 of k=3: dcg = 1/log2(4) = 0.5; idcg = 1
+        let ranked = ["a", "b", "c"];
+        let rel = ["c"];
+        assert!((ndcg_at_k(&ranked, &rel, 3) - 0.5).abs() < 1e-9);
+        // relevant first -> 1.0
+        assert!((ndcg_at_k(&["c", "a", "b"], &rel, 3) - 1.0).abs() < 1e-9);
+        // two relevant at ranks 2,3 of k=3:
+        //   dcg  = 1/log2(3) + 1/log2(4) = 0.6309 + 0.5
+        //   idcg = 1/log2(2) + 1/log2(3) = 1 + 0.6309
+        let rel2 = ["b", "c"];
+        let expected = (1.0 / 3.0f64.log2() + 1.0 / 4.0f64.log2())
+            / (1.0 / 2.0f64.log2() + 1.0 / 3.0f64.log2());
+        assert!((ndcg_at_k(&ranked, &rel2, 3) - expected).abs() < 1e-6);
+        // empty relevance set -> 0 by convention
+        assert_eq!(ndcg_at_k(&ranked, &[], 3), 0.0);
     }
 }

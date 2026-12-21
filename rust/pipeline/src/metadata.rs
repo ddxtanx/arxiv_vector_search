@@ -48,8 +48,10 @@ pub fn kaggle_credentials() -> Result<(String, String), String> {
     )
 }
 
-/// Parse one JSON-lines snapshot record -> Some(identifier) or None (filtered).
-pub fn parse_snapshot_line(line: &str) -> Option<String> {
+/// Parse one JSON-lines snapshot record -> Some((identifier, title)) or None
+/// (filtered). Titles are metadata (never chunk text) — they seed eval
+/// queries and contextual embedding headers.
+pub fn parse_snapshot_line(line: &str) -> Option<(String, String)> {
     let line = line.trim();
     if line.is_empty() {
         return None;
@@ -72,7 +74,14 @@ pub fn parse_snapshot_line(line: &str) -> Option<String> {
         .and_then(|last| last.get("version"))
         .and_then(|x| x.as_str())
         .unwrap_or("v1");
-    Some(format!("{id}{version}"))
+    let title = v
+        .get("title")
+        .and_then(|t| t.as_str())
+        .unwrap_or("")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    Some((format!("{id}{version}"), title))
 }
 
 pub fn seed_math_documents(cache_dir: &Path) -> Result<Vec<Document>, String> {
@@ -132,8 +141,12 @@ pub fn seed_math_documents(cache_dir: &Path) -> Result<Vec<Document>, String> {
     let mut docs = Vec::new();
     for line in reader.lines() {
         let line = line.map_err(|e| e.to_string())?;
-        if let Some(ident) = parse_snapshot_line(&line) {
-            docs.push(Document::arxiv(ident));
+        if let Some((ident, title)) = parse_snapshot_line(&line) {
+            docs.push(Document {
+                identifier: ident,
+                pdf_type: crate::common::DocumentType::Arxiv,
+                title: if title.is_empty() { None } else { Some(title) },
+            });
         }
     }
     Ok(docs)
@@ -146,33 +159,66 @@ mod tests {
     #[test]
     fn math_substring_filter() {
         // categories substring semantics (python `in`)
-        let a = r#"{"id":"2401.00001","categories":"math.GT cs.CG","versions":[{"version":"v1"},{"version":"v2"}]}"#;
-        assert_eq!(parse_snapshot_line(a).as_deref(), Some("2401.00001v2"));
-        let b = r#"{"id":"2401.00002","categories":"cs.LG","versions":[{"version":"v1"}]}"#;
+        let a = r#"{"id":"2401.00001","title":"A  paper\ntitle","categories":"math.GT cs.CG","versions":[{"version":"v1"},{"version":"v2"}]}"#;
+        assert_eq!(
+            parse_snapshot_line(a)
+                .as_ref()
+                .map(|(a, b)| (a.as_str(), b.as_str())),
+            Some(("2401.00001v2", "A paper title"))
+        );
+        let b =
+            r#"{"id":"2401.00002","title":"x","categories":"cs.LG","versions":[{"version":"v1"}]}"#;
         assert_eq!(parse_snapshot_line(b), None);
         // substring "math" inside another token still matches (parity)
-        let c = r#"{"id":"x/1","categories":"foo.mathbar","versions":[{"version":"v1"}]}"#;
+        let c =
+            r#"{"id":"x/1","title":"y","categories":"foo.mathbar","versions":[{"version":"v1"}]}"#;
         assert!(parse_snapshot_line(c).is_some());
     }
 
     #[test]
     fn withdrawn_dropped_comments_maybe_null() {
-        let a = r#"{"id":"1","categories":"math","comments":"Withdrawn by author","versions":[{"version":"v1"}]}"#;
+        let a = r#"{"id":"1","title":"t","categories":"math","comments":"Withdrawn by author","versions":[{"version":"v1"}]}"#;
         assert_eq!(parse_snapshot_line(a), None);
-        let b = r#"{"id":"1","categories":"math","comments":null,"versions":[{"version":"v1"}]}"#;
-        assert_eq!(parse_snapshot_line(b).as_deref(), Some("1v1"));
-        let c = r#"{"id":"1","categories":"math","versions":[{"version":"v1"}]}"#;
-        assert_eq!(parse_snapshot_line(c).as_deref(), Some("1v1"));
+        let b = r#"{"id":"1","title":"t","categories":"math","comments":null,"versions":[{"version":"v1"}]}"#;
+        assert_eq!(
+            parse_snapshot_line(b)
+                .as_ref()
+                .map(|(a, b)| (a.as_str(), b.as_str())),
+            Some(("1v1", "t"))
+        );
+        let c = r#"{"id":"1","title":"t","categories":"math","versions":[{"version":"v1"}]}"#;
+        assert_eq!(
+            parse_snapshot_line(c)
+                .as_ref()
+                .map(|(a, b)| (a.as_str(), b.as_str())),
+            Some(("1v1", "t"))
+        );
     }
 
     #[test]
     fn version_pick_last_and_fallback() {
-        let a = r#"{"id":"math/0211052","categories":"math.AG","versions":[{"version":"v1"},{"version":"v2"},{"version":"v3"}]}"#;
-        assert_eq!(parse_snapshot_line(a).as_deref(), Some("math/0211052v3"));
-        let b = r#"{"id":"math/0211052","categories":"math.AG","versions":[]}"#;
-        assert_eq!(parse_snapshot_line(b).as_deref(), Some("math/0211052v1"));
+        let a = r#"{"id":"math/0211052","title":"t","categories":"math.AG","versions":[{"version":"v1"},{"version":"v2"},{"version":"v3"}]}"#;
+        assert_eq!(
+            parse_snapshot_line(a)
+                .as_ref()
+                .map(|(a, b)| (a.as_str(), b.as_str())),
+            Some(("math/0211052v3", "t"))
+        );
+        let b = r#"{"id":"math/0211052","title":"t","categories":"math.AG","versions":[]}"#;
+        assert_eq!(
+            parse_snapshot_line(b)
+                .as_ref()
+                .map(|(a, b)| (a.as_str(), b.as_str())),
+            Some(("math/0211052v1", "t"))
+        );
         let c = r#"{"id":"math/0211052","categories":"math.AG"}"#;
-        assert_eq!(parse_snapshot_line(c).as_deref(), Some("math/0211052v1"));
+        // missing title -> empty string (stored as NULL)
+        assert_eq!(
+            parse_snapshot_line(c)
+                .as_ref()
+                .map(|(a, b)| (a.as_str(), b.as_str())),
+            Some(("math/0211052v1", ""))
+        );
     }
 
     #[test]
