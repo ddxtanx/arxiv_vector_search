@@ -7,10 +7,15 @@
 //! Split-only mode (parity testing): JSONL {"identifier","text"} on stdin.
 //! Output: one NDJSON object per chunk, then a summary line.
 
+pub mod texstrip;
+
+pub use texstrip::{strip_tex, TexDoc, TexSection};
+
 const SEPARATORS: &[&str] = &[
     "\n\n\n", "\n\n", ". \n", ".\n", ". ", "? ", "! ", "; ", "\n", " ", "",
 ];
 
+#[derive(Debug, Clone)]
 pub struct Params {
     pub chunk_size: usize,
     pub chunk_overlap: usize,
@@ -186,6 +191,9 @@ pub struct Chunk {
     pub chunk_index: usize,
     pub start_index: usize,
     pub text: String,
+    /// Section title for tex-sourced chunks (structure-aware chunking);
+    /// None for PDF-sourced chunks.
+    pub section: Option<String>,
 }
 
 fn map_page(start_index: usize, page_lens: &[usize]) -> i32 {
@@ -216,6 +224,7 @@ fn make_chunks(full: Vec<char>, page_lens: &[usize], p: &Params) -> Vec<Chunk> {
                 chunk_index: ci,
                 start_index: found,
                 text: t.clone(),
+                section: None,
             });
         }
     }
@@ -397,6 +406,30 @@ pub fn extract_document(path: &str, p: &Params) -> Result<Vec<Chunk>, String> {
 pub fn chunk_text(full_text: &str, p: &Params) -> Vec<Chunk> {
     let (lens, chars) = text_to_pages(full_text.to_string());
     make_chunks(chars, &lens, p)
+}
+
+/// Structure-aware chunking for tex-sourced documents: chunks never straddle
+/// section boundaries; `page_index` = section ordinal, `chunk_index` is a
+/// global sequence, `section` carries the heading for contextual headers.
+pub fn chunk_tex_document(doc: &TexDoc, p: &Params) -> Vec<Chunk> {
+    let mut out = Vec::new();
+    let mut ci = 0usize;
+    for (si, sec) in doc.sections.iter().enumerate() {
+        let chars: Vec<char> = sec.text.chars().collect();
+        let len = chars.len();
+        let mut cs = make_chunks(chars, &[len], p);
+        for c in cs.drain(..) {
+            out.push(Chunk {
+                page_index: si as i32,
+                chunk_index: ci,
+                start_index: c.start_index,
+                text: c.text,
+                section: sec.title.clone(),
+            });
+            ci += 1;
+        }
+    }
+    out
 }
 
 /// rayon-parallel extract+split over many files (used by the pipeline).
